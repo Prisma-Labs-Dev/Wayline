@@ -21,6 +21,7 @@ from wayline.dispatcher.runtime.cancellation import TaskCancellation
 from wayline.dispatcher.runtime.containers import ContainerManager
 from wayline.dispatcher.runtime.heartbeat import HeartbeatLease
 from wayline.dispatcher.tasks.common import (
+    PiAssistantError,
     best_effort_release_reason,
     cancel_reason,
     did_timeout,
@@ -310,6 +311,8 @@ def run_reason_task(
             total_ms,
         )
         return "success"
+    except PiAssistantError as exc:
+        return exc.outcome
     finally:
         lease.stop()
         best_effort_release_reason(client, project.project.id, worker.name)

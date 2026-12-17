@@ -66,6 +66,7 @@ class DispatcherReport(BaseModel):
     applied_settings_revision: RuntimeCount
     stale_after_seconds: Annotated[int, Field(strict=True, ge=30)]
     counts: RuntimeCounts
+    suspended_projects: list[str] = Field(default_factory=list)
     workers: list[RuntimeWorker] = Field(max_length=512)
 
 

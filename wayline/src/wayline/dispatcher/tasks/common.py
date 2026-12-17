@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
 
+from wayline.dispatcher.workers.adapters.pi import PiDriver
 from wayline.dispatcher.config import DispatchConfig, WorkerConfig
 from wayline.dispatcher.session_capture import start_capture
 from wayline.dispatcher.protocol.client import WaylineClient
@@ -72,6 +74,20 @@ def write_graph_snapshot_reference(
     )
 
 
+class PiAssistantError(RuntimeError):
+    """Terminal model error, even when Pi itself exits successfully."""
+
+    def __init__(self, message: dict):
+        # Never include the raw provider payload in telemetry or logs.
+        super().__init__("Pi returned a terminal assistant error")
+        blocked = message.get("stopReason") in ("aborted", "refusal", "content_filter") or re.search(
+            r"\b(?:policy|refus\w*|forbidden|blocked|flagged|safety|content.?filter|403|422)\b",
+            str(message.get("errorMessage", "")), re.IGNORECASE,
+        )
+        self.outcome = "assistant_blocked" if blocked else "assistant_error"
+
+
+
 def run_worker_process(
     container_manager: ContainerManager,
     container_name: str,
@@ -123,6 +139,14 @@ def run_worker_process(
             cancellation.attach_process(process)
         result = process.communicate(timeout=communicate_timeout(timeout_seconds))
         error_status = None
+        if worker.type == "pi" and not result.cancelled and not did_timeout(result):
+            message = PiDriver.last_assistant(result.stdout)
+            if message and (message.get("stopReason") in ("error", "aborted", "refusal", "content_filter") or message.get("errorMessage")):
+                error_status = "failed"
+                failure = PiAssistantError(message)
+                if telemetry is not None:
+                    telemetry[0].notes.append("pi_" + failure.outcome)
+                raise failure
         return result
     finally:
         if lease is not None:
