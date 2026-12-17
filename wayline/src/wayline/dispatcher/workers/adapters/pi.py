@@ -203,11 +203,12 @@ class PiDriver(WorkerDriver):
                 return session_id
         return None
 
-    def extract_response_text(self, stdout: str, stderr: str) -> str:
+    @classmethod
+    def last_assistant(cls, stdout: str) -> dict[str, Any] | None:
         assistant_message: dict[str, Any] | None = None
-        for event in self._iter_events(stdout):
+        for event in cls._iter_events(stdout):
             event_type = event.get("type")
-            if event_type == "turn_end":
+            if event_type in ("message_end", "turn_end"):
                 message = event.get("message")
                 if isinstance(message, dict) and message.get("role") == "assistant":
                     assistant_message = message
@@ -218,6 +219,10 @@ class PiDriver(WorkerDriver):
                         if isinstance(message, dict) and message.get("role") == "assistant":
                             assistant_message = message
                             break
+        return assistant_message
+
+    def extract_response_text(self, stdout: str, stderr: str) -> str:
+        assistant_message = self.last_assistant(stdout)
         if assistant_message is None:
             return stdout
         content = assistant_message.get("content")

@@ -12,6 +12,7 @@ from wayline.dispatcher.runtime.cancellation import TaskCancellation
 from wayline.dispatcher.runtime.containers import ContainerManager
 from wayline.dispatcher.runtime.heartbeat import HeartbeatLease
 from wayline.dispatcher.tasks.common import (
+    PiAssistantError,
     best_effort_release,
     cancel_reason,
     did_timeout,
@@ -234,6 +235,9 @@ def run_explore_task(
         )
         best_effort_release(client, project.project.id, intent.id, worker.name)
         return "failed"
+    except PiAssistantError as exc:
+        best_effort_release(client, project.project.id, intent.id, worker.name)
+        return exc.outcome
     except Exception:
         LOG.exception("explore task crashed project=%s intent=%s worker=%s", project.project.id, intent.id, worker.name)
         best_effort_release(client, project.project.id, intent.id, worker.name)

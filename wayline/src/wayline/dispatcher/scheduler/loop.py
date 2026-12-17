@@ -7,6 +7,7 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import requests
@@ -31,6 +32,7 @@ from wayline.server.runtime_models import DispatcherReport, RUNTIME_FIELDS, Runt
 
 LOG = logging.getLogger(__name__)
 UNHEALTHY_RETRY_AFTER_SECONDS = 5
+MAX_ASSISTANT_ERRORS = 3
 REJECTED_RETRY_AFTER_SECONDS = 5
 BOOTSTRAP_INTENT_DESCRIPTION = "bootstrap"
 BOOTSTRAP_INTENT_CREATOR = "dispatcher.bootstrap"
@@ -252,6 +254,8 @@ class DispatcherLoop:
                 running_projects=len({task.project_id for task in self.futures.values()}),
                 admitted_projects=len(self.runtime_project_ids),
             ),
+            suspended_projects=sorted(pid for pid, count in self.assistant_errors.items()
+                                      if count >= MAX_ASSISTANT_ERRORS),
             workers=[RuntimeWorker(
                 name=worker.name, type=worker.type, task_types=worker.task_types,
                 max_running=worker.max_running, running=counts.get(worker.name, 0),
@@ -676,6 +680,23 @@ class DispatcherLoop:
         LOG.info("dispatched explore project=%s intent=%s worker=%s", project.project.id, intent.id, worker.name)
         return True
 
+    @cached_property
+    def assistant_errors(self) -> dict[str, int]:
+        # Trip per project so a provider refusal cannot move to another worker.
+        return {}
+
+    def _record_assistant_outcome(self, project_id: str, outcome: str) -> None:
+        errors = self.assistant_errors.get(project_id, 0)
+        if errors >= MAX_ASSISTANT_ERRORS:
+            return  # A late success from another slot cannot reopen this project.
+        if outcome not in ("assistant_error", "assistant_blocked"):
+            self.assistant_errors.pop(project_id, None)
+            return
+        count = MAX_ASSISTANT_ERRORS if outcome == "assistant_blocked" else errors + 1
+        self.assistant_errors[project_id] = count
+        if count >= MAX_ASSISTANT_ERRORS:
+            LOG.error("dispatch suspended project=%s reason=%s; operator review required", project_id, outcome)
+
     def _select_worker(self, project_id: str, task_type: str) -> WorkerSelection:
         now = time.time()
         candidates: list[WorkerConfig] = []
@@ -691,6 +712,9 @@ class DispatcherLoop:
             running = running_counts.get(worker.name, 0)
             if running >= worker.max_running:
                 blocked_busy.append(f"{worker.name}({running}/{worker.max_running})")
+                continue
+            if self.assistant_errors.get(project_id, 0) >= MAX_ASSISTANT_ERRORS:
+                blocked_unhealthy.append(f"{worker.name}(project suspended)")
                 continue
             unhealthy_until = self.worker_unhealthy_until.get(worker.name, 0)
             if unhealthy_until > now:
@@ -876,7 +900,8 @@ class DispatcherLoop:
                         outcome,
                     )
                 self._clear_project_log_state(task.project_id)
-                if outcome == "unhealthy":
+                self._record_assistant_outcome(task.project_id, outcome)
+                if outcome in ("unhealthy", "assistant_error"):
                     retry_after_seconds = UNHEALTHY_RETRY_AFTER_SECONDS
                     self.worker_unhealthy_until[task.worker_name] = time.time() + retry_after_seconds
                     LOG.info(

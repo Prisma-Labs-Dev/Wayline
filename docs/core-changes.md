@@ -343,3 +343,37 @@ The new active-only metadata route does not replace or restrict the existing tit
 The ordinary exploration facts remain append-only; origin refinement is the stated management
 exception. The server still relies on consumers to assess whether evidence actually proves a
 goal, and the scheduler still lacks cross-process admission and worker-quota coordination.
+
+## Pi execution and run quality
+
+A terminal Pi assistant error, abort or explicit refusal fails the invocation and bypasses
+conclude fallback, even if the CLI exited cleanly. The session and usage records agree on
+failure. Usage availability is a separate signal. A successful zero-token response is
+distinct from unknown usage.
+
+After three consecutive assistant errors on a project, the dispatcher suspends further
+dispatch for that project. An explicit provider block or abort suspends it immediately.
+Unrelated projects remain eligible. Already running tasks can finish. A late success
+cannot clear a suspension. The Runtime panel and GET /runtime show suspended project
+IDs. The hold is local to the dispatcher process. Pause affected work and investigate
+before restarting, since restarting clears in-memory holds. Upgrade server and dispatcher
+together using the [installation guide](installation.md#stop-restart-back-up-and-upgrade).
+
+The read-only exporter accepts a loopback HTTP server and a workflow or project ID.
+
+```sh
+python3 scripts/run-quality.py --server http://127.0.0.1:8000 --run-id workflow_001
+```
+
+It emits one run-quality/v1 JSON object. A completed workflow still requires review.
+Observed failures are counted separately from usage gaps. Historical Pi zero-usage error
+markers are included without rewriting past records. Issue suffixes are counts.
+No human effort is inferred. Missing API data or invalid identities cause a nonzero exit.
+
+Artifact checks compare required project paths with the server inventory and downloaded
+bytes with recorded sizes and SHA-256 digests. Inline Markdown code references starting
+with inputs/ or outputs/ are checked against verified output paths and names declared
+in evidence-manifest.json input_files. Unresolved references are advisory because a review
+can quote a missing path. Ellipsis placeholders are skipped. The exporter never opens
+local paths named by an artifact. Input file contents, free-form prose and the truth of
+a conclusion require independent review.

@@ -538,3 +538,40 @@ def test_eight_cold_helpers_initialize_record_and_report_through_shared_owner(cl
         assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
         assert conn.execute('SELECT COUNT(*) FROM usage_outbox_meta').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM pending_usage').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('stop,detail,amount,status,expected', [
+    ('error', 'provider unavailable', 0, 'assistant_error', None),
+    ('error', 'HTTP 422 policy rejection', 1, 'assistant_blocked', 1),
+    ('aborted', '', None, 'assistant_blocked', None),
+    ('stop', '', 0, None, 0),
+    ('stop', '', None, None, None),
+])
+def test_pi_terminal_result_overrides_clean_exit(client, tmp_path, stop, detail, amount, status, expected):
+    import sys
+    from wayline.dispatcher.config import LocalConfig
+    from wayline.dispatcher.runtime.local_backend import LocalBackend
+    from wayline.dispatcher.tasks.common import PiAssistantError, run_worker_process
+    backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path / 'runs')))
+    reporter = Reporter(client)
+    message = {'role': 'assistant', 'stopReason': stop, 'errorMessage': detail}
+    if amount is not None:
+        message['usage'] = dict(input=amount, output=0, cacheRead=0, cacheWrite=0)
+    text = stream({'type': 'message_end', 'message': message})
+
+    def run():
+        return run_worker_process(backend, backend.ensure_running('proj_001'), worker('pi'),
+            [sys.executable, '-c', 'import sys;print(sys.argv[1])', text], phase='bootstrap',
+            timeout_seconds=2, usage_client=reporter, usage_project_id='proj_001')
+
+    if status:
+        with pytest.raises(PiAssistantError) as failure:
+            run()
+        assert failure.value.outcome == status
+    else:
+        assert run().returncode == 0
+    row = client.get('/usage/attempts').json()['items'][0]
+    assert row['status'] == ('failed' if status else 'success')
+    assert row['readings'][0]['input_tokens'] == expected
+    if status:
+        assert 'pi_' + status in row['notes']

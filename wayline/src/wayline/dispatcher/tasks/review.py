@@ -6,7 +6,7 @@ import uuid
 from wayline.dispatcher.contracts import parse_json_output
 from wayline.dispatcher.history import worker_history_server_url
 from wayline.dispatcher.runtime.heartbeat import HeartbeatLease
-from wayline.dispatcher.tasks.common import run_worker_process, did_timeout, task_healthcheck_enabled
+from wayline.dispatcher.tasks.common import PiAssistantError, run_worker_process, did_timeout, task_healthcheck_enabled
 from wayline.dispatcher.workers.registry import get_driver
 
 LOG = logging.getLogger(__name__)
@@ -62,6 +62,8 @@ def run_review_task(config, client, container_manager, project, worker, cancella
         cli_session_id = driver.extract_session(session, result.stdout, result.stderr)
         response = client.decide_review(review_id, {**identity, **payload, 'cli_session_id': cli_session_id})
         return 'success' if response.ok else 'failed'
+    except PiAssistantError as exc:
+        return exc.outcome
     except Exception:
         LOG.exception('Independent review failed review=%s', review_id)
         return 'failed'

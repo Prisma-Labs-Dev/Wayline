@@ -389,3 +389,19 @@ def test_startup_only_worker_healthcheck_runs_automatic_startup_check() -> None:
     loop.run_startup_healthchecks()
 
     assert calls == [False]
+
+
+def test_assistant_errors_suspend_only_the_affected_project():
+    loop = _loop()
+    loop.config = make_config()
+    loop.futures = {}
+    for result in ('assistant_error', 'success', 'assistant_error', 'assistant_error'):
+        loop._record_assistant_outcome('a', result)
+    assert loop._select_worker('a', 'reason').worker is not None
+    loop._record_assistant_outcome('a', 'assistant_error')
+    loop._record_assistant_outcome('a', 'success')
+    assert loop._select_worker('a', 'reason').worker is None
+    assert loop._select_worker('b', 'reason').worker is not None
+    loop._record_assistant_outcome('b', 'assistant_blocked')
+    assert loop._select_worker('b', 'reason').worker is None
+    assert loop._runtime_report().suspended_projects == ['a', 'b']
