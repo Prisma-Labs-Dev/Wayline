@@ -99,8 +99,12 @@ are rejected. Re-saving identical values does not increment the settings revisio
 `GET /runtime/settings` is the small settings/revision response used by dispatcher polling.
 `POST /runtime/dispatchers/{id}` is the internal heartbeat endpoint. Reports contain
 `configured`, `effective`, `applied_settings_revision`, `stale_after_seconds`, `counts`,
-and the safe `workers` list. The server adds freshness, desired limits, pending status,
-and worker capacity calculations to `GET /runtime`.
+`suspended_projects`, `retrying_projects`, and the safe `workers` list. The server adds
+freshness, desired limits, pending status, and worker capacity calculations to
+`GET /runtime`. `suspended_projects` are held for operator review (repeated assistant errors
+or an explicit provider block); `retrying_projects` are in a bounded automatic retry after
+a gateway budget block or an unresolved bootstrap timeout. Both lists are dispatcher-local
+and in-memory; older snapshots without `retrying_projects` still validate and read as `[]`.
 
 The existing `GET /settings` and `PUT /settings` endpoints still control intent and reason
 lease timeouts. Runtime concurrency controls do not change those lease settings.

@@ -544,6 +544,8 @@ def test_eight_cold_helpers_initialize_record_and_report_through_shared_owner(cl
     ('error', 'provider unavailable', 0, 'assistant_error', None),
     ('error', 'HTTP 422 policy rejection', 1, 'assistant_blocked', 1),
     ('aborted', '', None, 'assistant_blocked', None),
+    ('error', '402: {"message":"Spend guard refused request. Check remaining budget and outstanding holds."}', 0, 'budget_blocked', None),
+    ('error', '502: {"message":"Provider charge uncertain. Check the spend guard."}', 0, 'budget_blocked', None),
     ('stop', '', 0, None, 0),
     ('stop', '', None, None, None),
 ])

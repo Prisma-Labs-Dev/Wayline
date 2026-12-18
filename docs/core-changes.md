@@ -359,6 +359,24 @@ IDs. The hold is local to the dispatcher process. Pause affected work and invest
 before restarting, since restarting clears in-memory holds. Upgrade server and dispatcher
 together using the [installation guide](installation.md#stop-restart-back-up-and-upgrade).
 
+A local spend-guard/gateway refusal (`budget_blocked`, e.g. a 402 caused by an unresolved
+charge after an interrupted request) is kept separate from an operator-review suspension.
+It does not count as an assistant error. Instead the project enters a bounded automatic
+retry with `runtime.retry_backoff_seconds` delays (default 15, 30, 60, 120, 240, 300
+seconds); a bootstrap execute timeout not resolved by its conclude fallback
+(`bootstrap_timeout`) uses the shorter `runtime.bootstrap_timeout_retry_backoff_seconds`
+schedule (default 15, 30, 60 seconds) because each retry repeats a full timeout. Pending
+retries appear as `retrying_projects` in GET /runtime and are logged (`task retry
+scheduled` / `cleared` / `exhausted`). Only one retry can run per project at a time.
+Earlier parallel tasks cannot clear or exhaust the retry schedule. Provider blocks
+still suspend immediately, even when billing text is present. Both schedules share
+the attempt counter. A non-retryable retry result clears the retry, and once
+the retry budget is exhausted the project falls back to the operator-review hold. Other
+failures are not retried automatically. Retry and suspension state is in-memory only, so
+restarting the dispatcher clears it; no database migration is required, but server and
+dispatcher must be upgraded together because the runtime report gained
+`retrying_projects`.
+
 The read-only exporter accepts a loopback HTTP server and a workflow or project ID.
 
 ```sh

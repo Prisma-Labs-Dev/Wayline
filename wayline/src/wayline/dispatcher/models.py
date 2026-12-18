@@ -15,6 +15,7 @@ class RunningTask:
     fact_count: int | None = None
     hint_count: int | None = None
     open_intent_count: int | None = None
+    predates_retry: bool = False
 
 
 @dataclass(slots=True)

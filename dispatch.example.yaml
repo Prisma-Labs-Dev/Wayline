@@ -20,6 +20,10 @@ runtime:
   worker_healthcheck: "startup_only"
   # Prompt set loaded from wayline/src/wayline/dispatcher/prompts/.
   prompt_group: "default"
+  # Optional delays (seconds) between bounded automatic retries of retryable
+  # outcomes. List length is the retry cap before operator review. Defaults:
+  # retry_backoff_seconds: [15, 30, 60, 120, 240, 300]          # gateway budget block
+  # bootstrap_timeout_retry_backoff_seconds: [15, 30, 60]        # unresolved bootstrap timeout
 
 tasks:
   bootstrap:

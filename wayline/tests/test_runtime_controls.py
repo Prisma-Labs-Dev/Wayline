@@ -94,6 +94,27 @@ def test_runtime_snapshots_show_applied_pending_stale_and_worker_capacity(client
     assert client.get("/runtime").json()["dispatchers"][0]["online"] is False
 
 
+def test_runtime_snapshots_carry_retrying_projects_and_default_for_legacy_reports(client):
+    assert client.post(
+        "/runtime/dispatchers/dispatcher_retry",
+        json=report(suspended_projects=[], retrying_projects=["proj_007"]),
+    ).status_code == 204
+    retrying = client.get("/runtime").json()["dispatchers"][0]
+    assert retrying["retrying_projects"] == ["proj_007"]
+    assert retrying["suspended_projects"] == []
+
+    # A snapshot published by a pre-fix dispatcher has no retrying_projects.
+    legacy = report()
+    legacy.pop("retrying_projects", None)
+    assert client.post("/runtime/dispatchers/dispatcher_legacy", json=legacy).status_code == 204
+    legacy_view = next(
+        item for item in client.get("/runtime").json()["dispatchers"]
+        if item["id"] == "dispatcher_legacy"
+    )
+    assert legacy_view["retrying_projects"] == []
+    assert legacy_view["suspended_projects"] == []
+
+
 def test_multiple_dispatchers_apply_caps_independently_and_never_publish_environments(client):
     client.put("/runtime/settings", json={"max_workers": 4})
     for name in ("dispatcher_a", "dispatcher_b"):

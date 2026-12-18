@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -658,3 +659,106 @@ def test_unhealthy_worker_fails_over_to_healthy_worker(http_client: TestClient) 
 
     assert project.project.status == "completed"
     assert any(intent.worker == "good" for intent in project.intents)
+
+
+class _TimedLocalProcess(LocalProcess):
+    """LocalProcess that honours the task timeout (the shared test helper does not)."""
+
+    def __init__(self, command: list[str], env: dict[str, str], timeout_seconds: int) -> None:
+        super().__init__(command, env)
+        self.timeout_seconds = timeout_seconds
+
+    def communicate(self, timeout: float | None) -> ProcessResult:
+        limit = self.timeout_seconds if timeout is None else min(timeout, self.timeout_seconds)
+        return super().communicate(limit)
+
+
+class _TimedContainerManager(LocalContainerManager):
+    def build_exec_process(
+        self,
+        _container_name: str,
+        env: dict[str, str],
+        command: list[str],
+        timeout_seconds: int | None = None,
+        kill_after_seconds: int = 5,
+    ) -> _TimedLocalProcess:
+        assert timeout_seconds is not None
+        assert kill_after_seconds == 5
+        return _TimedLocalProcess(command, env, timeout_seconds)
+
+
+def _recovery_config(*, retry_backoff_seconds: list[int], bootstrap_timeout: int = 1) -> DispatchConfig:
+    config = _config(
+        bootstrap=_phase("complete"),
+        reason=_phase("complete", zero_outcomes=["intent"]),
+        explore=_phase("fact"),
+    )
+    config = config.model_copy(update={
+        "runtime": config.runtime.model_copy(update={
+            "retry_backoff_seconds": retry_backoff_seconds,
+            "bootstrap_timeout_retry_backoff_seconds": retry_backoff_seconds,
+        }),
+        "tasks": config.tasks.model_copy(update={
+            "bootstrap": config.tasks.bootstrap.model_copy(update={"timeout": bootstrap_timeout}),
+        }),
+    })
+    env = dict(config.workers[0].env)
+    # First attempt runs longer than the 1 s bootstrap timeout; conclude fails,
+    # so the task reports bootstrap_timeout instead of a hard failure.
+    env["MOCK_BOOTSTRAP"] = json.dumps({"delay": [2.5, 2.5], "outcomes": {"complete": 1.0}})
+    env["MOCK_BOOTSTRAP_CONCLUDE"] = _phase("command_fail", zero_outcomes=["fact"])
+    worker = config.workers[0].model_copy(update={"env": env})
+    return config.model_copy(update={"workers": [worker]})
+
+
+def test_bootstrap_timeout_retries_after_backoff_and_resumes_when_clear(http_client: TestClient) -> None:
+    client = InProcessClient(http_client)
+    containers = _TimedContainerManager()
+    config = _recovery_config(retry_backoff_seconds=[1])
+    loop = _loop(config, client, containers)
+    project_id = _create_project(http_client)
+
+    try:
+        _dispatch_and_wait(loop)
+        report = loop._runtime_report()
+        assert report.retrying_projects == [project_id]
+        assert report.suspended_projects == []
+        assert loop.assistant_errors.get(project_id, 0) == 0
+        assert client.get_project(project_id).project.status == "active"
+        assert loop._select_worker(project_id, "bootstrap").worker is None
+
+        # The transient block "clears" (the next attempt is fast and valid).
+        config.workers[0].env["MOCK_BOOTSTRAP"] = _phase("complete")
+        time.sleep(1.1)
+        _dispatch_and_wait(loop)
+        project = client.get_project(project_id)
+        report = loop._runtime_report()
+    finally:
+        loop.close()
+
+    assert project.project.status == "completed"
+    assert report.retrying_projects == []
+    assert report.suspended_projects == []
+
+
+def test_bootstrap_timeout_retry_exhaustion_hands_project_to_operator_review(http_client: TestClient) -> None:
+    client = InProcessClient(http_client)
+    containers = _TimedContainerManager()
+    config = _recovery_config(retry_backoff_seconds=[1])
+    loop = _loop(config, client, containers)
+    project_id = _create_project(http_client)
+
+    try:
+        _dispatch_and_wait(loop)
+        assert loop._runtime_report().retrying_projects == [project_id]
+        time.sleep(1.1)
+        _dispatch_and_wait(loop)
+        report = loop._runtime_report()
+        selection = loop._select_worker(project_id, "bootstrap")
+    finally:
+        loop.close()
+
+    assert report.retrying_projects == []
+    assert report.suspended_projects == [project_id]
+    assert selection.worker is None
+    assert selection.blocked_unhealthy == ["mock-worker(project suspended)"]

@@ -224,7 +224,7 @@ def run_bootstrap_task(
                 preview(first.stdout),
                 preview(first.stderr),
             )
-            return _try_conclude_fallback(
+            outcome = _try_conclude_fallback(
                 config,
                 client,
                 container_manager,
@@ -237,6 +237,18 @@ def run_bootstrap_task(
                 lease,
                 cancellation,
             )
+            if outcome != "failed":
+                return outcome
+            # The timeout is not a provider block: keep the stage retryable
+            # with bounded backoff instead of letting the workflow sit idle
+            # until its deadline. Do not convert other failures this way.
+            LOG.warning(
+                "bootstrap timeout left unresolved project=%s intent=%s worker=%s; retryable bootstrap_timeout",
+                project.project.id,
+                intent.id,
+                worker.name,
+            )
+            return "bootstrap_timeout"
         LOG.warning(
             "bootstrap command failed project=%s intent=%s worker=%s code=%s execute_ms=%s total_ms=%s stdout_preview=%s stderr_preview=%s",
             project.project.id,

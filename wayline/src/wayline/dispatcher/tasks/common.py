@@ -74,15 +74,37 @@ def write_graph_snapshot_reference(
     )
 
 
+# A spend-guard/gateway refusal (or a transport-level 402) is a billing block,
+# not a policy or content refusal: it needs bounded retry, not immediate
+# operator-review suspension. Match the gateway's own error text before the
+# broader refusal regex below so "Spend guard refused request..." is not read
+# as a content refusal just because it contains "refused".
+BUDGET_BLOCK_PATTERN = re.compile(
+    r"\b(?:spend guard refused request|budget blocked by \d+ unresolved charge|budget exceeded:|budget_refused"
+    r"|provider charge uncertain|http 402\b|402:)",
+    re.IGNORECASE,
+)
+
+
 class PiAssistantError(RuntimeError):
     """Terminal model error, even when Pi itself exits successfully."""
 
     def __init__(self, message: dict):
         # Never include the raw provider payload in telemetry or logs.
         super().__init__("Pi returned a terminal assistant error")
-        blocked = message.get("stopReason") in ("aborted", "refusal", "content_filter") or re.search(
-            r"\b(?:policy|refus\w*|forbidden|blocked|flagged|safety|content.?filter|403|422)\b",
-            str(message.get("errorMessage", "")), re.IGNORECASE,
+        detail = str(message.get("errorMessage", ""))
+        # Explicit terminal stops and policy errors override incidental billing text.
+        if message.get("stopReason") in ("aborted", "refusal", "content_filter") or re.search(
+            r"\b(?:policy|forbidden|flagged|safety|content.?filter|403|422)\b", detail, re.IGNORECASE,
+        ):
+            self.outcome = "assistant_blocked"
+            return
+        if BUDGET_BLOCK_PATTERN.search(detail):
+            self.outcome = "budget_blocked"
+            return
+        blocked = re.search(
+            r"\b(?:refus\w*|blocked)\b",
+            detail, re.IGNORECASE,
         )
         self.outcome = "assistant_blocked" if blocked else "assistant_error"
 

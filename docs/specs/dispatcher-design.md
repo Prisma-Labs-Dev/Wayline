@@ -308,6 +308,49 @@ configured CLI with `--help` at startup and uses its existing login. A usable bi
 proof that its login or chosen model will work. Local mode does not need provider keys in
 `dispatch.yaml`.
 
+## Task failure and bounded retry
+
+Task outcomes are separated into hard assistant failures and retryable external blocks.
+
+- `assistant_error` (other terminal provider errors) counts toward a per-project
+  three-strike limit. `assistant_blocked` (an explicit policy/content refusal or an aborted
+  provider turn) suspends the project immediately. Suspended projects are reported in
+  `GET /runtime` as `suspended_projects` and require operator review before the dispatcher
+  is restarted.
+- `budget_blocked` is a local spend-guard/gateway refusal (for example `402: Spend guard
+  refused request. Check remaining budget and outstanding holds.`) or a "provider charge
+  uncertain" gateway error. It is an external, reconcilable budget block, not a provider
+  policy decision, and never counts as an assistant error.
+- `bootstrap_timeout` is returned when the bootstrap execute phase times out and its
+  same-session conclude fallback does not produce a conclusion. Such a timeout is retryable
+  instead of being treated as an assistant block or a hard failure. Other task failures
+  (`failed`, `rejected`, `unhealthy`, `cancelled`, `assistant_*`) keep their existing
+  semantics and are not retried by this path.
+
+Retryable outcomes are retried with bounded backoff. `budget_blocked` uses
+`runtime.retry_backoff_seconds` (default `[15, 30, 60, 120, 240, 300]`; a refused probe is
+a cheap local 402 and the schedule spans ~12.75 minutes to cover billing reconciliation).
+`bootstrap_timeout` uses `runtime.bootstrap_timeout_retry_backoff_seconds` (default
+`[15, 30, 60]`) because each timeout retry repeats a full execute timeout. The list length
+is the retry cap. Both outcomes share one consecutive attempt counter, checked
+against the latest outcome's schedule. Explicit abort, refusal, content-filter and policy
+signals always take precedence over billing language. A local spend-guard 402 prevents
+forwarding, while a charge-uncertain 502 may already have incurred provider usage.
+While a retry is pending the project is reported in `GET /runtime` as
+`retrying_projects` and its workers are skipped with a `retry pending` reason; the retry is
+a normal dispatch of eligible work. The dispatcher waits for earlier parallel work to
+finish and allows one retry at a time. Earlier results neither spend nor clear a retry,
+though operator blocks and assistant error counts still apply. A non-retryable result
+from the retry itself (including success) clears the
+pending retry, and an inactive project clears it during state refresh. When the retry
+budget is exhausted, the project enters the operator-review hold (`suspended_projects`)
+and is not retried further. Every schedule, clear, and exhaustion is logged by the
+dispatcher (`task retry scheduled`, `task retry cleared`, `task retry exhausted`).
+
+Both holds are local to the dispatcher process and are not persisted in the database.
+Restarting the dispatcher clears pending retries and operator-review holds; upgrade the
+server and dispatcher together so `GET /runtime` accepts the `retrying_projects` field.
+
 ## Worker drivers
 
 Each driver implements command construction, health checks, session extraction, and result
@@ -429,6 +472,8 @@ processes also inherit the dispatcher's host environment.
 | `runtime.worker_healthcheck` | `startup_only` by default; also `startup_and_task` or `disabled` |
 | `runtime.prompt_group` | Required packaged prompt directory name |
 | `runtime.history_server_url` | Optional worker-reachable HTTP(S) base URL for historical context; see [workflows](../workflows.md) |
+| `runtime.retry_backoff_seconds` | Optional positive-second delay list for bounded automatic retries of `budget_blocked` (default `[15, 30, 60, 120, 240, 300]`); its length is the retry cap before operator review |
+| `runtime.bootstrap_timeout_retry_backoff_seconds` | Optional positive-second delay list for bounded automatic retries of `bootstrap_timeout` (default `[15, 30, 60]`); its length is the retry cap |
 | `container.image` | Required in container mode |
 | `container.network_mode` | Required in container mode |
 | `container.completed_action` | Required in container mode: `stop` retains completed standalone containers; `remove` deletes them |

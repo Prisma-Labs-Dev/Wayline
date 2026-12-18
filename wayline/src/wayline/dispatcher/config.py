@@ -8,7 +8,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 
 TaskType = Literal["reason", "explore", "bootstrap"]
@@ -173,6 +173,23 @@ class RuntimeConfig(BaseModel):
     execution: ExecutionMode = "container"
     prompt_group: str = Field(min_length=1)
     history_server_url: str | None = None
+    # Per-project delays between automatic retries of retryable task outcomes.
+    # The list length is the retry cap; when it is exhausted the project is
+    # suspended for operator review. A gateway budget block is a cheap 402
+    # probe, so its default schedule spans ~12.75 minutes to cover billing
+    # reconciliation; a bootstrap timeout retry costs a full execute timeout,
+    # so its default schedule is shorter (3 retries).
+    retry_backoff_seconds: list[int] = Field(default_factory=lambda: [15, 30, 60, 120, 240, 300])
+    bootstrap_timeout_retry_backoff_seconds: list[int] = Field(default_factory=lambda: [15, 30, 60])
+
+    @field_validator("retry_backoff_seconds", "bootstrap_timeout_retry_backoff_seconds")
+    @classmethod
+    def validate_retry_backoff_seconds(cls, value: list[int], info: ValidationInfo) -> list[int]:
+        if not value:
+            raise ValueError(f"{info.field_name} must contain at least one delay")
+        if any(delay < 1 for delay in value):
+            raise ValueError(f"{info.field_name} entries must be at least 1 second")
+        return value
 
     @field_validator("history_server_url")
     @classmethod

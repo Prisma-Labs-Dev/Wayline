@@ -24,6 +24,10 @@ runtime:
   interval: 3
   healthcheck_timeout: 15
   prompt_group: "default"
+  # Optional bounded retry delays (seconds). List length = retry cap before
+  # operator review. Defaults:
+  # retry_backoff_seconds: [15, 30, 60, 120, 240, 300]          # gateway budget block
+  # bootstrap_timeout_retry_backoff_seconds: [15, 30, 60]        # unresolved bootstrap timeout
 
 tasks:
   bootstrap:

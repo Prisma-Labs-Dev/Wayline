@@ -34,6 +34,11 @@ LOG = logging.getLogger(__name__)
 UNHEALTHY_RETRY_AFTER_SECONDS = 5
 MAX_ASSISTANT_ERRORS = 3
 REJECTED_RETRY_AFTER_SECONDS = 5
+# Outcomes that are transient external blocks rather than assistant/provider
+# failures. They never trip the operator-review suspension directly; instead
+# they are retried with bounded backoff (see runtime.retry_backoff_seconds)
+# and only escalate once that retry budget is exhausted.
+RETRYABLE_OUTCOMES = ("budget_blocked", "bootstrap_timeout")
 BOOTSTRAP_INTENT_DESCRIPTION = "bootstrap"
 BOOTSTRAP_INTENT_CREATOR = "dispatcher.bootstrap"
 
@@ -45,6 +50,17 @@ class WorkerSelection:
     blocked_unhealthy: list[str]
     blocked_rejected: list[str]
     blocked_task_type: list[str]
+    blocked_retry: list[str]
+
+
+@dataclass(slots=True)
+class RetryState:
+    """In-memory bounded retry bookkeeping for one project (dispatcher-local)."""
+
+    outcome: str
+    attempts: int
+    first_failed_at: float
+    next_retry_at: float
 
 
 class DispatcherLoop:
@@ -256,6 +272,7 @@ class DispatcherLoop:
             ),
             suspended_projects=sorted(pid for pid, count in self.assistant_errors.items()
                                       if count >= MAX_ASSISTANT_ERRORS),
+            retrying_projects=sorted(self.retry_state),
             workers=[RuntimeWorker(
                 name=worker.name, type=worker.type, task_types=worker.task_types,
                 max_running=worker.max_running, running=counts.get(worker.name, 0),
@@ -506,11 +523,12 @@ class DispatcherLoop:
             self._log_changed(
                 f"project:{project.project.id}:worker:reason",
                 logging.INFO,
-                "no worker available for reason project=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s",
+                "no worker available for reason project=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_retry=%s",
                 project.project.id,
                 selection.blocked_busy,
                 selection.blocked_unhealthy,
                 selection.blocked_rejected,
+                selection.blocked_retry,
             )
             return False
         self._clear_log_state(f"project:{project.project.id}:worker:reason")
@@ -570,12 +588,13 @@ class DispatcherLoop:
             self._log_changed(
                 f"project:{project.project.id}:worker:bootstrap",
                 logging.INFO,
-                "no worker available for bootstrap project=%s intent=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s",
+                "no worker available for bootstrap project=%s intent=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_retry=%s",
                 project.project.id,
                 intent.id,
                 selection.blocked_busy,
                 selection.blocked_unhealthy,
                 selection.blocked_rejected,
+                selection.blocked_retry,
             )
             return False
         self._clear_log_state(f"project:{project.project.id}:worker:bootstrap")
@@ -628,12 +647,13 @@ class DispatcherLoop:
             self._log_changed(
                 f"project:{project.project.id}:worker:explore",
                 logging.INFO,
-                "no worker available for explore project=%s intent=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s",
+                "no worker available for explore project=%s intent=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_retry=%s",
                 project.project.id,
                 intent.id,
                 selection.blocked_busy,
                 selection.blocked_unhealthy,
                 selection.blocked_rejected,
+                selection.blocked_retry,
             )
             return False
         self._clear_log_state(f"project:{project.project.id}:worker:explore")
@@ -685,17 +705,82 @@ class DispatcherLoop:
         # Trip per project so a provider refusal cannot move to another worker.
         return {}
 
-    def _record_assistant_outcome(self, project_id: str, outcome: str) -> None:
+    @cached_property
+    def retry_state(self) -> dict[str, RetryState]:
+        # Bounded automatic retry bookkeeping, local to the dispatcher process.
+        return {}
+
+    def _record_assistant_outcome(self, project_id: str, outcome: str, *, predates_retry: bool = False) -> None:
         errors = self.assistant_errors.get(project_id, 0)
         if errors >= MAX_ASSISTANT_ERRORS:
             return  # A late success from another slot cannot reopen this project.
+        # Parallel work launched before the block is not a retry attempt.
+        if predates_retry and outcome not in ("assistant_error", "assistant_blocked"):
+            return
+        if outcome in RETRYABLE_OUTCOMES:
+            self._schedule_retry(project_id, outcome)
+            return
+        if not predates_retry:
+            self._clear_retry(project_id, outcome)
         if outcome not in ("assistant_error", "assistant_blocked"):
             self.assistant_errors.pop(project_id, None)
             return
         count = MAX_ASSISTANT_ERRORS if outcome == "assistant_blocked" else errors + 1
         self.assistant_errors[project_id] = count
         if count >= MAX_ASSISTANT_ERRORS:
+            self._clear_retry(project_id, outcome)
             LOG.error("dispatch suspended project=%s reason=%s; operator review required", project_id, outcome)
+
+    def _retry_delays(self, outcome: str) -> list[int]:
+        if outcome == "bootstrap_timeout":
+            delays = getattr(self.config.runtime, "bootstrap_timeout_retry_backoff_seconds", None)
+            return list(delays) if delays else [15, 30, 60]
+        delays = getattr(self.config.runtime, "retry_backoff_seconds", None)
+        return list(delays) if delays else [15, 30, 60, 120, 240, 300]
+
+    def _schedule_retry(self, project_id: str, outcome: str) -> None:
+        delays = self._retry_delays(outcome)
+        state = self.retry_state.get(project_id)
+        attempts = (state.attempts if state is not None else 0) + 1
+        now = time.time()
+        if attempts > len(delays):
+            self.retry_state.pop(project_id, None)
+            self.assistant_errors[project_id] = MAX_ASSISTANT_ERRORS
+            LOG.error(
+                "task retry exhausted project=%s outcome=%s retries=%s; operator review required",
+                project_id,
+                outcome,
+                len(delays),
+            )
+            return
+        for task in self.futures.values():
+            if task.project_id == project_id:
+                task.predates_retry = True
+        delay = delays[attempts - 1]
+        self.retry_state[project_id] = RetryState(
+            outcome=outcome,
+            attempts=attempts,
+            first_failed_at=state.first_failed_at if state is not None else now,
+            next_retry_at=now + delay,
+        )
+        LOG.warning(
+            "task retry scheduled project=%s outcome=%s attempt=%s/%s retry_in=%ss",
+            project_id,
+            outcome,
+            attempts,
+            len(delays),
+            delay,
+        )
+
+    def _clear_retry(self, project_id: str, outcome: str) -> None:
+        state = self.retry_state.pop(project_id, None)
+        if state is not None:
+            LOG.info(
+                "task retry cleared project=%s outcome=%s attempts_used=%s",
+                project_id,
+                outcome,
+                state.attempts,
+            )
 
     def _select_worker(self, project_id: str, task_type: str) -> WorkerSelection:
         now = time.time()
@@ -704,10 +789,18 @@ class DispatcherLoop:
         blocked_unhealthy: list[str] = []
         blocked_rejected: list[str] = []
         blocked_task_type: list[str] = []
+        blocked_retry: list[str] = []
         running_counts = self._worker_counts()
+        retry = self.retry_state.get(project_id)
+        retry_pending = retry is not None and (
+            retry.next_retry_at > now or self._project_running_task_count(project_id) > 0
+        )
         for worker in self.config.workers:
             if task_type not in worker.task_types:
                 blocked_task_type.append(worker.name)
+                continue
+            if retry_pending:
+                blocked_retry.append(f"{worker.name}(retry pending)")
                 continue
             running = running_counts.get(worker.name, 0)
             if running >= worker.max_running:
@@ -727,12 +820,13 @@ class DispatcherLoop:
             candidates.append(worker)
         if not candidates:
             LOG.debug(
-                "worker selection project=%s task=%s no candidates blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_task_type=%s",
+                "worker selection project=%s task=%s no candidates blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_retry=%s blocked_task_type=%s",
                 project_id,
                 task_type,
                 blocked_busy,
                 blocked_unhealthy,
                 blocked_rejected,
+                blocked_retry,
                 blocked_task_type,
             )
             return WorkerSelection(
@@ -741,16 +835,18 @@ class DispatcherLoop:
                 blocked_unhealthy=blocked_unhealthy,
                 blocked_rejected=blocked_rejected,
                 blocked_task_type=blocked_task_type,
+                blocked_retry=blocked_retry,
             )
         ordered = choose_worker(candidates, running_counts)
         LOG.debug(
-            "worker selection project=%s task=%s candidates=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_task_type=%s chosen=%s",
+            "worker selection project=%s task=%s candidates=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_retry=%s blocked_task_type=%s chosen=%s",
             project_id,
             task_type,
             [f"{worker.name}({running_counts.get(worker.name, 0)}/{worker.max_running},p{worker.priority})" for worker in candidates],
             blocked_busy,
             blocked_unhealthy,
             blocked_rejected,
+            blocked_retry,
             blocked_task_type,
             ordered[0].name if ordered else None,
         )
@@ -760,6 +856,7 @@ class DispatcherLoop:
             blocked_unhealthy=blocked_unhealthy,
             blocked_rejected=blocked_rejected,
             blocked_task_type=blocked_task_type,
+            blocked_retry=blocked_retry,
         )
 
     def _worker_counts(self) -> dict[str, int]:
@@ -900,7 +997,7 @@ class DispatcherLoop:
                         outcome,
                     )
                 self._clear_project_log_state(task.project_id)
-                self._record_assistant_outcome(task.project_id, outcome)
+                self._record_assistant_outcome(task.project_id, outcome, predates_retry=task.predates_retry)
                 if outcome in ("unhealthy", "assistant_error"):
                     retry_after_seconds = UNHEALTHY_RETRY_AFTER_SECONDS
                     self.worker_unhealthy_until[task.worker_name] = time.time() + retry_after_seconds
@@ -1044,6 +1141,14 @@ class DispatcherLoop:
         self._workflow_cleanup_done.difference_update(active_workflows)
         self.runtime_project_ids.intersection_update(active_ids)
         inactive_status_by_id = {summary.id: summary.status for summary in summaries if summary.status != "active"}
+        for project_id in [pid for pid in self.retry_state if pid not in active_ids]:
+            state = self.retry_state.pop(project_id)
+            LOG.info(
+                "task retry cleared project=%s outcome=%s attempts_used=%s reason=project_inactive",
+                project_id,
+                state.outcome,
+                state.attempts,
+            )
         for project_id, status in list(self._inactive_cleanup_done.items()):
             current_status = inactive_status_by_id.get(project_id)
             if current_status != status:
